@@ -62,11 +62,21 @@ def main(
         return height*width
 ```
 
-Supported types: `str`, `int`, `float`, `bool`, `Path`
+Supported types: `str`, `int`, `float`, `bool`, `Path`, `list[str]`, `list[int]`, `list[float]`
 
 Unannotated parameters default to `str`. `Optional[X]` parameters are treated as optional. Parameters without a default value are marked required and will block the run if left empty.
 
+List parameters render as a stack of individual entry fields with `+ Add item` and `×` buttons — no comma-separated strings, no parsing ambiguity.
+
 If your docstring describes parameters (Google, NumPy, or Sphinx style), those descriptions appear as inline hints next to each field.
+
+---
+
+## Persistence
+
+PYRUN remembers the last 10 scripts you opened and the last inputs you ran each one with. Recent scripts show up as clickable rows below the open button. When you reload a script, the form is pre-filled with whatever you last ran.
+
+Cached data lives in `~/.pyrun/`.
 
 ---
 

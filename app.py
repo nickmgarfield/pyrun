@@ -19,6 +19,7 @@ import traceback
 from pathlib import Path
 from typing import get_type_hints, get_origin, get_args, Union
 from types import NoneType
+import persistence
 
 
 
@@ -38,6 +39,16 @@ def resolve_type(annotation):
         return str, True  # no annotation -> treat as str, required if no default
     is_opt, inner = is_optional(annotation)
     return inner, not is_opt
+
+
+def resolve_list_type(annotation) -> tuple[bool, type]:
+    """Return (True, inner_type) for list[str/int/float], else (False, str)."""
+    origin = get_origin(annotation)
+    if origin is list:
+        args = get_args(annotation)
+        if args and args[0] in (str, int, float):
+            return True, args[0]
+    return False, str
 
 
 
@@ -200,6 +211,59 @@ class PathParameter(ParameterWidget):
         return Path(v) if v else None
 
 
+class ListParameter(ParameterWidget):
+    """Dynamic row list for list[str], list[int], or list[float]."""
+
+    def __init__(self, parent, parameter, hint_type, doc="", inner_type=str):
+        super().__init__(parent, parameter, hint_type, doc)
+        self.inner_type = inner_type
+        self.rows = []  # parallel list of (frame, StringVar)
+
+        self.rows_frame = tk.Frame(self.frame, bg="#111111")
+        self.rows_frame.pack(fill="x", pady=(4, 0))
+
+        add_row = tk.Frame(self.frame, bg="#111111")
+        add_row.pack(fill="x", pady=(4, 0))
+        _button(add_row, "+ Add item", self._add_row,
+                bg="#1A1A1A", fg="#666666", padx=6, pady=1).pack(side="left")
+
+        default = parameter.default
+        seeds = default if default is not inspect.Parameter.empty and isinstance(default, list) else []
+        for val in (seeds or [""]):
+            self._add_row("" if val == "" else str(val))
+
+    def _add_row(self, value=""):
+        var = tk.StringVar(value=value)
+        row = tk.Frame(self.rows_frame, bg="#111111")
+        row.pack(fill="x", pady=(0, 2))
+        _entry(row, var).pack(side="left", fill="x", expand=True, ipady=3)
+        _button(row, "×", lambda r=row, v=var: self._remove_row(r, v),
+                bg="#1A1A1A", fg="#555555", padx=6, pady=1).pack(side="right", padx=(4, 0))
+        self.rows.append((row, var))
+
+    def _remove_row(self, frame, var):
+        frame.destroy()
+        self.rows = [(f, v) for f, v in self.rows if v is not var]
+
+    def restore(self, values: list):
+        for frame, _ in self.rows:
+            frame.destroy()
+        self.rows.clear()
+        for val in (values or [""]):
+            self._add_row(str(val))
+
+    def get_value(self):
+        result = []
+        for _, var in self.rows:
+            v = var.get().strip()
+            if v:
+                result.append(self.inner_type(v))
+        if not result:
+            default = self.parameter.default
+            return default if default is not inspect.Parameter.empty else []
+        return result
+
+
 # Map types -> widget classes
 WIDGET_MAP = {
     str:   StringParameter,
@@ -333,6 +397,10 @@ class PyRunApp:
             font=("Consolas", 9), fg="#333333", bg="#111111"
         ).pack(pady=(0, 16))
 
+        # Recent scripts (rebuilt when a script is loaded)
+        self.recent_frame = tk.Frame(self.content, bg="#111111")
+        self.recent_frame.pack(fill="x", pady=(0, 8))
+
         # Script info label (hidden until loaded)
         self.script_info = tk.Frame(self.content, bg="#161616")
         self.info_name = tk.Label(
@@ -380,6 +448,8 @@ class PyRunApp:
             state="disabled"
         )
 
+        self._refresh_recent()
+
     def _console_write(self, text, color="#888888"):
         self.console.config(state="normal")
         tag = f"color_{color}"
@@ -403,6 +473,8 @@ class PyRunApp:
 
     def _load_script(self, path):
         self.script_path = path
+        persistence.push_recent(path)
+        self._refresh_recent()
 
         # Clear previous parameters
         for w in self.parameter_widgets:
@@ -466,12 +538,21 @@ class PyRunApp:
 
         for name, parameter in sig.parameters.items():
             annotation = hints.get(name, parameter.annotation)
-            core_type, _ = resolve_type(annotation)
-
-            widget_cls = WIDGET_MAP.get(core_type, StringParameter)
             doc = parameter_docs.get(name, "")
-            widget = widget_cls(self.parameters_frame, parameter, core_type, doc=doc)
+
+            is_list, inner_type = resolve_list_type(annotation)
+            if is_list:
+                type_label = list[inner_type]
+                widget = ListParameter(self.parameters_frame, parameter,
+                                       type_label, doc=doc, inner_type=inner_type)
+            else:
+                core_type, _ = resolve_type(annotation)
+                widget_cls = WIDGET_MAP.get(core_type, StringParameter)
+                widget = widget_cls(self.parameters_frame, parameter, core_type, doc=doc)
+
             self.parameter_widgets.append(widget)
+
+        self._restore_inputs()
 
         # Show run button and console
         self.run_btn.pack(fill="x", pady=(0, 12))
@@ -510,6 +591,7 @@ class PyRunApp:
         filename = os.path.basename(self.script_path)
         args_str = ", ".join(f"{k}={v!r}" for k, v in kwargs.items())
         self._console_write(f"> main({args_str})", "#E8B84B")
+        persistence.save_inputs(self.script_path, kwargs)
 
         # Disable run button
         self.run_btn.config(state="disabled", text="⟳  Running…", bg="#1A2A1A", fg="#5A8F5A")
@@ -545,6 +627,61 @@ class PyRunApp:
 
     def _restore_run_btn(self):
         self.run_btn.config(state="normal", text="▶  Run", bg="#2A4A2A", fg="#A8D8A8")
+
+    # ── Recent scripts ─────────────────────────────────────────────────────
+
+    def _refresh_recent(self):
+        for w in self.recent_frame.winfo_children():
+            w.destroy()
+
+        recent = persistence.load_recent()
+        if not recent:
+            return
+
+        tk.Label(
+            self.recent_frame, text="RECENT", font=("Consolas", 9, "bold"),
+            fg="#555555", bg="#111111", anchor="w"
+        ).pack(fill="x", pady=(0, 4))
+
+        for path in recent[:5]:
+            row = tk.Frame(self.recent_frame, bg="#161616", cursor="hand2")
+            row.pack(fill="x", pady=(0, 2))
+
+            tk.Label(
+                row, text=os.path.basename(path), font=("Consolas", 10, "bold"),
+                fg="#D4D4D4", bg="#161616", anchor="w"
+            ).pack(side="left", padx=(8, 4), pady=4)
+            tk.Label(
+                row, text=os.path.dirname(path), font=("Consolas", 8),
+                fg="#3A3A3A", bg="#161616", anchor="w"
+            ).pack(side="left", pady=4)
+
+            for widget in [row] + row.winfo_children():
+                widget.bind("<Button-1>", lambda e, p=path: self._load_script(p))
+
+    # ── Last inputs ────────────────────────────────────────────────────────
+
+    def _restore_inputs(self):
+        saved = persistence.load_inputs(self.script_path)
+        if not saved:
+            return
+        for widget in self.parameter_widgets:
+            val = saved.get(widget.parameter.name)
+            if val is None:
+                continue
+            if isinstance(widget, ListParameter):
+                widget.restore(val if isinstance(val, list) else [val])
+            elif isinstance(widget, BoolParameter):
+                widget.var.set(bool(val))
+                v = widget.var.get()
+                widget.btn.config(
+                    text="True" if v else "False",
+                    bg="#2A4A2A" if v else "#2A2A2A",
+                    fg="#A8D8A8" if v else "#666666",
+                )
+            else:
+                widget.var.set(str(val))
+
 
 
 
