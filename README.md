@@ -84,4 +84,4 @@ Cached data lives in `~/.pyrun/`.
 
 - Only reads `main()` — other functions are ignored
 - Top-level script code runs on load (same as a normal import)
-- No support for `*args`, `**kwargs`, or complex types like lists or dicts
+- No support for `*args`, `**kwargs`, or complex types like dicts
